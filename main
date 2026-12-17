@@ -1,0 +1,626 @@
+-- AUTO CLAW (mesin capit)
+-- Alur 1 putaran:
+--   1. Cari prize target (default Prize_Mat_BriarVine) yang paling dekat dengan capit
+--   2. Gerakkan capit pakai W/A/S/D sampai ClawMotor tepat di atas prize (hanya X/Z, tinggi diabaikan)
+--   3. Drop:FireServer() (capit turun) > tunggu > cek prize-nya hilang (dapat) atau tidak
+--   4. AUTO ON: ulangi sampai batas "Maks main"
+-- KALIBRASI (otomatis sebelum main pertama): tekan D & W sebentar, ukur arah + kecepatan capit.
+--   Jadi tidak masalah mesinnya menghadap ke mana.
+-- PENTING: kamu harus sudah dalam MODE MESIN CAPIT (W/A/S/D menggerakkan capit, bukan karakter).
+-- Prize di mesin ganti (refresh) tiap main: target dicari ulang tiap putaran, dan kalau prize
+-- yang sedang dituju hilang di tengah jalan, langsung pindah ke prize target terdekat yang baru.
+-- AUTO REFRESH ON = daftar prize diperbarui sendiri tiap 1 detik.
+-- Tombol: 5 = start/stop auto | F8 = refresh prize | X di window = matikan script
+
+local Players = game:GetService("Players")
+local VIM = game:GetService("VirtualInputManager")
+local UIS = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local FLAT = Vector3.new(1, 0, 1)
+
+if _G.StopAutoClaw then
+    pcall(_G.StopAutoClaw)
+end
+
+local CFG = {
+    MACHINE = "Event_ClawMachine",
+    TARGET = "Prize_Mat_BriarVine",
+    TOLERANCE = 0.3,      -- capit dianggap pas di atas prize kalau selisih < ini (stud)
+    DROP_WAIT = 8,        -- tunggu setelah Drop (capit turun-naik) sebelum cek hasil (detik)
+    MAX_PLAYS = 10,       -- batas main per START (jaga koin/tiket). 0 = tanpa batas
+    CALIB_PRESS = 0.4,    -- lama tekan tombol saat kalibrasi (detik)
+    SETTLE = 0.25,        -- tunggu capit berhenti setelah tombol dilepas (detik)
+    MAX_TAPS = 20,        -- maksimal ketukan koreksi per arah
+    ALIGN_TIMEOUT = 25,   -- batas waktu menyejajarkan (detik)
+    AUTO_REFRESH = true,  -- daftar prize diperbarui otomatis
+    REFRESH_GAP = 1,      -- jeda auto refresh (detik)
+}
+
+local ST = {
+    alive = true, auto = false, busy = false,
+    plays = 0, wins = 0,
+    calib = nil, -- { right = Vector3 (arah D), up = Vector3 (arah W), speedR, speedU }
+    status = "Siap. Masuk mode mesin capit dulu.",
+}
+local conns = {}
+
+-- ==========================================================
+-- OBJEK MESIN
+-- ==========================================================
+local function machine()
+    return workspace:FindFirstChild(CFG.MACHINE)
+end
+local function motor()
+    local m = machine()
+    local housing = m and m:FindFirstChild("ClawHousing")
+    return housing and housing:FindFirstChild("ClawMotor")
+end
+local function positionOf(object)
+    if not object or not object.Parent then
+        return nil
+    end
+    if object:IsA("BasePart") then
+        return object.Position
+    end
+    if object:IsA("Model") then
+        local ok, cframe = pcall(function()
+            return (object:GetBoundingBox())
+        end)
+        if ok and cframe then
+            return cframe.Position
+        end
+    end
+    local ok, pivot = pcall(function()
+        return object:GetPivot()
+    end)
+    return ok and pivot.Position or nil
+end
+local function motorPos()
+    return positionOf(motor())
+end
+local function prizesFolder()
+    local m = machine()
+    return m and m:FindFirstChild("Prizes")
+end
+-- Semua prize target, paling dekat dengan capit duluan
+local function findTargets()
+    local list = {}
+    local folder, mp = prizesFolder(), motorPos()
+    for _, prize in ipairs(folder and folder:GetChildren() or {}) do
+        if prize.Name == CFG.TARGET then
+            local position = positionOf(prize)
+            if position then
+                table.insert(list, {
+                    prize = prize, pos = position,
+                    dist = mp and ((position - mp) * FLAT).Magnitude or 0,
+                })
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.dist < b.dist
+    end)
+    return list
+end
+local function dropRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local claw = remotes and remotes:FindFirstChild("ClawMachine")
+    return claw and claw:FindFirstChild("Drop")
+end
+
+-- ==========================================================
+-- TOMBOL
+-- ==========================================================
+local held = {}
+local function key(code, down)
+    if (held[code] or false) == down then
+        return
+    end
+    held[code] = down
+    VIM:SendKeyEvent(down, code, false, game)
+end
+local function releaseAll()
+    for code, down in pairs(held) do
+        if down then
+            key(code, false)
+        end
+    end
+end
+-- Tunggu; false kalau script dimatikan / auto di-STOP
+local function wait(seconds, ignoreAuto)
+    local t = 0
+    while t < seconds do
+        if not ST.alive or (not ignoreAuto and not ST.busy) then
+            return false
+        end
+        t += task.wait()
+    end
+    return true
+end
+local function setStatus(text)
+    ST.status = text
+end
+
+-- ==========================================================
+-- KALIBRASI: tekan D lalu W sebentar, ukur gerakan capit
+-- ==========================================================
+local function measure(code)
+    local before = motorPos()
+    if not before then
+        return nil
+    end
+    key(code, true)
+    local ok = wait(CFG.CALIB_PRESS)
+    key(code, false)
+    if not ok or not wait(CFG.SETTLE) then
+        return nil
+    end
+    local delta = (motorPos() - before) * FLAT
+    return delta
+end
+
+local function calibrate()
+    setStatus("Kalibrasi: tekan D...")
+    local dR = measure(Enum.KeyCode.D)
+    if not dR then
+        return false, "Kalibrasi batal"
+    end
+    -- balik ke posisi awal biar tidak mentok
+    key(Enum.KeyCode.A, true); wait(CFG.CALIB_PRESS); key(Enum.KeyCode.A, false); wait(CFG.SETTLE)
+    setStatus("Kalibrasi: tekan W...")
+    local dU = measure(Enum.KeyCode.W)
+    if not dU then
+        return false, "Kalibrasi batal"
+    end
+    key(Enum.KeyCode.S, true); wait(CFG.CALIB_PRESS); key(Enum.KeyCode.S, false); wait(CFG.SETTLE)
+
+    if dR.Magnitude < 0.05 or dU.Magnitude < 0.05 then
+        print(string.format("[Auto Claw] kalibrasi gagal: gerak D %.2f, W %.2f stud", dR.Magnitude, dU.Magnitude))
+        return false, "Capit tidak bergerak. Sudah masuk mode mesin capit? (atau capit mentok di pinggir)"
+    end
+    ST.calib = {
+        right = dR.Unit, up = dU.Unit,
+        speedR = dR.Magnitude / CFG.CALIB_PRESS, speedU = dU.Magnitude / CFG.CALIB_PRESS,
+    }
+    print(string.format("[Auto Claw] kalibrasi OK: D = (%.2f, %.2f) %.1f stud/dtk | W = (%.2f, %.2f) %.1f stud/dtk | sudut %.0f",
+        ST.calib.right.X, ST.calib.right.Z, ST.calib.speedR, ST.calib.up.X, ST.calib.up.Z, ST.calib.speedU,
+        math.deg(math.acos(math.clamp(ST.calib.right:Dot(ST.calib.up), -1, 1)))))
+    return true
+end
+
+local highlight = Instance.new("Highlight")
+highlight.FillColor = Color3.fromRGB(80, 255, 120)
+highlight.OutlineColor = Color3.fromRGB(255, 255, 255)
+highlight.FillTransparency = 0.4
+highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+highlight.Enabled = false
+
+-- ==========================================================
+-- SEJAJARKAN capit di atas prize (per arah: kanan/kiri dulu, lalu atas/bawah)
+-- ==========================================================
+local function errorAlong(targetPos, axis)
+    local mp = motorPos()
+    return mp and ((targetPos - mp) * FLAT):Dot(axis) or nil
+end
+
+-- getTarget() mengembalikan posisi prize terbaru (prize bisa bergeser)
+local function alignAxis(getTarget, axis, speed, plusKey, minusKey, label)
+    -- 1. Tahan tombol sampai hampir sampai (sisakan jarak rem)
+    local brake = math.max(CFG.TOLERANCE, speed * 0.08)
+    local started = os.clock()
+    while ST.busy and ST.alive do
+        local targetPos = getTarget()
+        local e = targetPos and errorAlong(targetPos, axis)
+        if not e then
+            releaseAll()
+            return false
+        end
+        if math.abs(e) <= brake or os.clock() - started > CFG.ALIGN_TIMEOUT then
+            break
+        end
+        key(e > 0 and plusKey or minusKey, true)
+        key(e > 0 and minusKey or plusKey, false)
+        setStatus(string.format("Geser %s: selisih %.2f stud", label, e))
+        task.wait()
+    end
+    releaseAll()
+    if not wait(CFG.SETTLE) then
+        return false
+    end
+    -- 2. Ketukan koreksi kecil sampai masuk toleransi
+    for _ = 1, CFG.MAX_TAPS do
+        local targetPos = getTarget()
+        local e = targetPos and errorAlong(targetPos, axis)
+        if not e then
+            return false
+        end
+        if math.abs(e) <= CFG.TOLERANCE then
+            return true
+        end
+        local duration = math.clamp(math.abs(e) / speed * 0.8, 0.03, 0.4)
+        setStatus(string.format("Pas-kan %s: selisih %.2f stud (ketuk %.2f dtk)", label, e, duration))
+        local code = e > 0 and plusKey or minusKey
+        key(code, true)
+        local ok = wait(duration)
+        key(code, false)
+        if not ok or not wait(CFG.SETTLE) then
+            return false
+        end
+    end
+    local targetPos = getTarget()
+    local e = targetPos and errorAlong(targetPos, axis)
+    return e ~= nil and math.abs(e) <= CFG.TOLERANCE * 2
+end
+
+local function alignTo(prize)
+    -- Prize hilang (mesin refresh): pindah ke prize target terdekat yang baru
+    local function getTarget()
+        if not prize.Parent then
+            local fresh = findTargets()[1]
+            if not fresh then
+                return nil
+            end
+            prize = fresh.prize
+            highlight.Adornee = prize
+            print("[Auto Claw] prize di-refresh, pindah target")
+        end
+        return positionOf(prize)
+    end
+    local c = ST.calib
+    if not alignAxis(getTarget, c.right, c.speedR, Enum.KeyCode.D, Enum.KeyCode.A, "kanan/kiri") then
+        return false
+    end
+    if not alignAxis(getTarget, c.up, c.speedU, Enum.KeyCode.W, Enum.KeyCode.S, "atas/bawah") then
+        return false
+    end
+    -- cek ulang arah pertama (kalau dua arah tidak tegak lurus, bisa sedikit bergeser)
+    return alignAxis(getTarget, c.right, c.speedR, Enum.KeyCode.D, Enum.KeyCode.A, "kanan/kiri")
+end
+
+-- ==========================================================
+-- 1 PUTARAN
+-- ==========================================================
+local function playOnce(doDrop)
+    if not motor() then
+        return false, "ClawMotor tidak ditemukan (" .. CFG.MACHINE .. ".ClawHousing.ClawMotor)"
+    end
+    if not ST.calib then
+        local ok, message = calibrate()
+        if not ok then
+            return false, message
+        end
+    end
+    local targets = findTargets()
+    local target = targets[1]
+    if not target then
+        return false, "Tidak ada prize '" .. CFG.TARGET .. "' di mesin"
+    end
+    highlight.Adornee = target.prize
+    highlight.Enabled = true
+    print(string.format("[Auto Claw] target %s (%d di mesin), jarak %.1f stud", CFG.TARGET, #targets, target.dist))
+
+    if not alignTo(target.prize) then
+        releaseAll()
+        return false, "Gagal sejajar (prize bergeser / capit mentok)"
+    end
+    if not doDrop then
+        return true, "Sudah pas di atas prize (tes, tidak drop)"
+    end
+
+    local remote = dropRemote()
+    if not remote then
+        return false, "Remote ClawMachine.Drop tidak ditemukan"
+    end
+    setStatus("DROP!")
+    remote:FireServer()
+    ST.plays += 1
+    -- Tunggu capit turun-naik, lalu cek hasil
+    local waited = 0
+    while waited < CFG.DROP_WAIT and ST.alive do
+        setStatus(string.format("Capit turun... cek hasil %.0f dtk", CFG.DROP_WAIT - waited))
+        waited += task.wait(0.2)
+    end
+    -- (hasil dapat / tidak TIDAK ditebak: prize di mesin selalu refresh tiap main)
+    highlight.Enabled = false
+    print(string.format("[Auto Claw] main #%d selesai", ST.plays))
+    return true, string.format("Main #%d selesai", ST.plays)
+end
+
+-- ==========================================================
+-- UI
+-- ==========================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "AutoClawUI"
+gui.ResetOnSpawn = false
+gui.Parent = CoreGui
+highlight.Parent = gui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 300, 0, 470)
+frame.Position = UDim2.new(0, 60, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+frame.BorderSizePixel = 0
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", frame)
+
+local function make(class, props, parent)
+    local object = Instance.new(class)
+    object.BorderSizePixel = 0
+    for k, v in pairs(props) do
+        object[k] = v
+    end
+    object.Parent = parent or frame
+    if class == "TextButton" or class == "TextBox" then
+        Instance.new("UICorner", object).CornerRadius = UDim.new(0, 6)
+    end
+    return object
+end
+local function label(y, h, text, bold, color)
+    return make("TextLabel", {
+        Size = UDim2.new(1, -24, 0, h), Position = UDim2.new(0, 12, 0, y), BackgroundTransparency = 1,
+        Text = text, TextColor3 = color or (bold and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(170, 176, 188)),
+        Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham, TextSize = bold and 14 or 12,
+        TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    })
+end
+local function button(x, y, w, text, color)
+    return make("TextButton", {
+        Size = UDim2.new(0, w, 0, 30), Position = UDim2.new(0, x, 0, y), BackgroundColor3 = color,
+        Text = text, TextColor3 = Color3.fromRGB(255, 255, 255), Font = Enum.Font.GothamBold, TextSize = 12,
+    })
+end
+local boxes = {}
+local function field(y, text, keyName)
+    label(y + 6, 20, text)
+    local box = make("TextBox", {
+        Size = UDim2.new(0, 70, 0, 26), Position = UDim2.new(1, -82, 0, y), BackgroundColor3 = Color3.fromRGB(40, 44, 54),
+        Text = tostring(CFG[keyName]), ClearTextOnFocus = false, TextColor3 = Color3.fromRGB(255, 255, 255),
+        Font = Enum.Font.GothamMedium, TextSize = 13,
+    })
+    boxes[keyName] = box
+    table.insert(conns, box.FocusLost:Connect(function()
+        local value = tonumber(box.Text)
+        if value and value >= 0 then
+            CFG[keyName] = value
+        else
+            box.Text = tostring(CFG[keyName])
+        end
+    end))
+end
+
+label(10, 20, "AUTO CLAW", true)
+local closeButton = button(258, 8, 30, "X", Color3.fromRGB(170, 48, 48))
+closeButton.Size = UDim2.new(0, 30, 0, 24)
+
+label(38, 16, "Prize target (nama di folder Prizes):")
+local targetBox = make("TextBox", {
+    Size = UDim2.new(1, -24, 0, 28), Position = UDim2.new(0, 12, 0, 56), BackgroundColor3 = Color3.fromRGB(40, 44, 54),
+    Text = CFG.TARGET, ClearTextOnFocus = false, TextColor3 = Color3.fromRGB(255, 255, 255),
+    Font = Enum.Font.GothamMedium, TextSize = 12,
+})
+table.insert(conns, targetBox.FocusLost:Connect(function()
+    local text = targetBox.Text:match("^%s*(.-)%s*$")
+    if text ~= "" then
+        CFG.TARGET = text
+    end
+    targetBox.Text = CFG.TARGET
+end))
+
+local prizeButton = button(12, 90, 134, "REFRESH PRIZE (F8)", Color3.fromRGB(70, 74, 86))
+local refreshToggle = button(154, 90, 134, "", Color3.fromRGB(36, 140, 76))
+local prizeList = make("ScrollingFrame", {
+    Size = UDim2.new(1, -24, 0, 90), Position = UDim2.new(0, 12, 0, 124), BackgroundColor3 = Color3.fromRGB(32, 35, 43),
+    ScrollBarThickness = 4, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(0, 0, 0, 0),
+})
+Instance.new("UICorner", prizeList).CornerRadius = UDim.new(0, 6)
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 2)
+listLayout.Parent = prizeList
+
+field(222, "Toleransi pas (stud)", "TOLERANCE")
+field(252, "Tunggu setelah drop (dtk)", "DROP_WAIT")
+field(282, "Maks main (0 = tanpa batas)", "MAX_PLAYS")
+
+local calibButton = button(12, 316, 134, "KALIBRASI", Color3.fromRGB(112, 80, 164))
+local testButton = button(154, 316, 134, "TES SEJAJAR", Color3.fromRGB(46, 104, 180))
+local onceButton = button(12, 352, 134, "MAIN 1x", Color3.fromRGB(196, 128, 32))
+local autoButton = button(154, 352, 134, "AUTO: OFF", Color3.fromRGB(36, 140, 76))
+
+local statsLabel = label(390, 18, "", true, Color3.fromRGB(110, 220, 140))
+local statusLabel = label(410, 52, "", false)
+
+-- Daftar jenis prize di mesin (jumlah per nama)
+local lastSignature = nil
+local function refreshPrizes()
+    local counts, order = {}, {}
+    local folder = prizesFolder()
+    for _, prize in ipairs(folder and folder:GetChildren() or {}) do
+        if not counts[prize.Name] then
+            table.insert(order, prize.Name)
+        end
+        counts[prize.Name] = (counts[prize.Name] or 0) + 1
+    end
+    table.sort(order)
+    -- Gambar ulang hanya kalau isi / target berubah (tidak berkedip, baris tidak hilang saat diklik)
+    local parts = { CFG.TARGET }
+    for _, name in ipairs(order) do
+        table.insert(parts, name .. "=" .. counts[name])
+    end
+    local signature = table.concat(parts, "|")
+    if signature == lastSignature then
+        return
+    end
+    lastSignature = signature
+    for _, child in ipairs(prizeList:GetChildren()) do
+        if child:IsA("TextButton") then
+            child:Destroy()
+        end
+    end
+    if #order == 0 then
+        setStatus("Folder " .. CFG.MACHINE .. ".Prizes kosong / tidak ada")
+    end
+    for _, name in ipairs(order) do
+        local row = make("TextButton", {
+            Size = UDim2.new(1, -6, 0, 22), BackgroundColor3 = name == CFG.TARGET and Color3.fromRGB(46, 104, 180)
+                or Color3.fromRGB(40, 44, 54),
+            Text = string.format("  %s  (%d)", name, counts[name]), TextColor3 = Color3.fromRGB(235, 235, 240),
+            Font = Enum.Font.Gotham, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+        }, prizeList)
+        table.insert(conns, row.Activated:Connect(function()
+            CFG.TARGET = name
+            targetBox.Text = name
+            refreshPrizes()
+        end))
+    end
+end
+
+-- Jalankan tugas di background (satu per satu)
+local function run(task_fn)
+    if ST.busy then
+        return
+    end
+    ST.busy = true
+    task.spawn(function()
+        local ok, err = pcall(task_fn)
+        releaseAll()
+        if not ok then
+            warn("[Auto Claw] error: " .. tostring(err))
+            setStatus("Error: " .. tostring(err))
+        end
+        ST.busy = false
+        ST.auto = false
+    end)
+end
+
+local function stopAll()
+    ST.busy = false
+    ST.auto = false
+    releaseAll()
+    highlight.Enabled = false
+end
+
+-- Refresh: daftar prize + tandai target terdekat yang baru
+local function refreshNow()
+    refreshPrizes()
+    local target = findTargets()[1]
+    if target and not ST.busy then
+        highlight.Adornee = target.prize
+        highlight.Enabled = true
+    elseif not target then
+        highlight.Enabled = false
+    end
+end
+local function updateRefreshToggle()
+    refreshToggle.Text = "AUTO REFRESH: " .. (CFG.AUTO_REFRESH and "ON" or "OFF")
+    refreshToggle.BackgroundColor3 = CFG.AUTO_REFRESH and Color3.fromRGB(36, 140, 76) or Color3.fromRGB(70, 74, 86)
+end
+updateRefreshToggle()
+table.insert(conns, refreshToggle.Activated:Connect(function()
+    CFG.AUTO_REFRESH = not CFG.AUTO_REFRESH
+    updateRefreshToggle()
+end))
+table.insert(conns, prizeButton.Activated:Connect(function()
+    refreshNow()
+    setStatus("Prize di-refresh")
+end))
+task.spawn(function()
+    while ST.alive do
+        if CFG.AUTO_REFRESH then
+            pcall(refreshNow)
+        end
+        task.wait(CFG.REFRESH_GAP)
+    end
+end)
+table.insert(conns, calibButton.Activated:Connect(function()
+    run(function()
+        local ok, message = calibrate()
+        setStatus(ok and "Kalibrasi OK (detail di F9)" or message)
+    end)
+end))
+table.insert(conns, testButton.Activated:Connect(function()
+    run(function()
+        local _, message = playOnce(false)
+        setStatus(message)
+    end)
+end))
+table.insert(conns, onceButton.Activated:Connect(function()
+    run(function()
+        local _, message = playOnce(true)
+        setStatus(message)
+    end)
+end))
+local function toggleAuto()
+    if ST.busy then
+        stopAll()
+        setStatus("Berhenti")
+        return
+    end
+    ST.auto = true
+    local startPlays = ST.plays
+    run(function()
+        while ST.busy and ST.alive do
+            if CFG.MAX_PLAYS > 0 and ST.plays - startPlays >= CFG.MAX_PLAYS then
+                setStatus("Batas maks main tercapai")
+                break
+            end
+            local ok, message = playOnce(true)
+            setStatus(message)
+            if not ok then
+                break -- ada masalah: berhenti, jangan buang main
+            end
+            if not wait(1) then
+                break
+            end
+        end
+    end)
+end
+table.insert(conns, autoButton.Activated:Connect(toggleAuto))
+table.insert(conns, UIS.InputBegan:Connect(function(input, processed)
+    if processed or UIS:GetFocusedTextBox() then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.Five then
+        toggleAuto()
+    elseif input.KeyCode == Enum.KeyCode.F8 then
+        refreshNow()
+        setStatus("Prize di-refresh (F8)")
+    end
+end))
+
+local function exit()
+    stopAll()
+    ST.alive = false
+    for _, c in ipairs(conns) do
+        c:Disconnect()
+    end
+    gui:Destroy()
+    _G.StopAutoClaw = nil
+end
+_G.StopAutoClaw = exit
+table.insert(conns, closeButton.Activated:Connect(exit))
+
+-- Tampilan status
+task.spawn(function()
+    while ST.alive do
+        local mp = motorPos()
+        local target = findTargets()[1]
+        local detail = ""
+        if mp and target and ST.calib then
+            local e = (target.pos - mp) * FLAT
+            detail = string.format("\nSelisih: kanan %.2f | atas %.2f stud", e:Dot(ST.calib.right), e:Dot(ST.calib.up))
+        elseif not mp then
+            detail = "\nClawMotor tidak ditemukan"
+        end
+        statsLabel.Text = string.format("Main %d | Kalibrasi %s", ST.plays, ST.calib and "OK" or "belum")
+        statusLabel.Text = ST.status .. detail
+        autoButton.Text = (ST.busy and ST.auto) and "STOP AUTO" or "AUTO: OFF"
+        autoButton.BackgroundColor3 = (ST.busy and ST.auto) and Color3.fromRGB(170, 48, 48) or Color3.fromRGB(36, 140, 76)
+        task.wait(0.2)
+    end
+end)
+
+refreshPrizes()
